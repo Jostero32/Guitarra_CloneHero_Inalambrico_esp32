@@ -8,15 +8,17 @@
  * existían» en el teléfono.
  *
  * Aquí la guitarra se anuncia como un control con joystick:
- *   - El rasgueo mueve el eje Y del joystick y la cruceta (hat / D-pad),
- *     igual que las guitarras de Xbox 360 que Clone Hero ya conoce.
+ *   - El rasgueo mueve la cruceta (hat / D-pad), igual que las guitarras de
+ *     Xbox 360 que Clone Hero ya conoce.
  *   - Los trastes, el botón extra y el menú usan solo botones que Android
  *     reconoce siempre: A, B, X, Y, L1, R1, Select y Start.
+ *   - Cada pulsador pasa por un antirrebote (Antirrebote.h) para que un rebote
+ *     no cuente como doble rasgueo ni corte una nota larga.
  *
  * Librería: ESP32-BLE-Gamepad (lemmingDev) 0.8.x, que instala NimBLE-Arduino.
  *
- * Nota de hardware: GPIO34 y GPIO35 son solo de entrada y NO tienen pull-up
- * interna. Esos dos botones necesitan una resistencia de 10 kΩ a 3V3.
+ * Nota de hardware: GPIO34 a GPIO39 son solo de entrada y NO tienen pull-up
+ * interna. Un botón en esos pines necesita una resistencia externa de 10 kΩ.
  *
  * El botón 10 usa GPIO23. No use GPIO12: es pin de arranque y, con la pull-up
  * interna activa, un reinicio por watchdog lo deja en alto y el ESP32 entra en
@@ -26,15 +28,32 @@
 #include <Arduino.h>
 #include <BleGamepad.h>  // https://github.com/lemmingDev/ESP32-BLE-Gamepad
 
+#include "Antirrebote.h"
+
 // Nombre distinto al de la versión de botones, para que el teléfono no
 // reutilice el emparejamiento anterior (que guarda el descriptor HID viejo).
-BleGamepad bleGamepad("Guitarra Naranja");
+BleGamepad bleGamepad("Guitarra Morada");
 
 // Tipo de dispositivo HID. CONTROLLER_TYPE_GAMEPAD hace que Android traduzca
 // los botones a A, B, X, Y, L1, Select y Start. Con CONTROLLER_TYPE_JOYSTICK
 // los botones llegan como BUTTON_1..BUTTON_16, que muchos juegos tampoco leen;
 // cámbielo solo si su teléfono funciona mejor así.
 const uint8_t TIPO_CONTROL = CONTROLLER_TYPE_GAMEPAD;
+
+// true si al presionar un botón el pin se lee en alto (HIGH). Depende de cómo
+// esté cableada cada guitarra: con pulsadores a GND normalmente abiertos es
+// false; con contactos normalmente cerrados a GND (como esta) es true.
+const bool PRESIONADO_ES_ALTO = true;
+
+// Antirrebote: un cambio solo cuenta si se mantiene este tiempo seguido.
+// Presionar se confirma rápido (latencia) y soltar más lento (evita rasgueos
+// dobles y notas largas cortadas). Probado en pruebas/prueba_antirrebote.cpp.
+const uint16_t ANTIRREBOTE_PRESIONAR_MS = 2;
+const uint16_t ANTIRREBOTE_SOLTAR_MS = 8;
+
+// El rasgueo se envía solo por la cruceta. Si además se mueve el eje Y, Clone
+// Hero o Android pueden recibir dos entradas por cada rasgueo.
+const bool RASGUEO_TAMBIEN_EN_EJE_Y = false;
 
 // Números de botón HID y la tecla en que los convierte Android.
 const uint8_t BTN_A = 1;
@@ -50,8 +69,8 @@ const uint8_t NUM_BOTONES_HID = 12;
 enum Funcion : uint8_t
 {
     TRASTE,           // Botón normal
-    RASGUEO_ARRIBA,   // Eje Y al mínimo y cruceta arriba
-    RASGUEO_ABAJO     // Eje Y al máximo y cruceta abajo
+    RASGUEO_ARRIBA,   // Cruceta arriba
+    RASGUEO_ABAJO     // Cruceta abajo
 };
 
 struct Entrada
@@ -70,11 +89,11 @@ const Entrada entradas[] = {
     {27, TRASTE, BTN_Y, "Amarillo"},
     {26, TRASTE, BTN_X, "Azul"},
     {25, TRASTE, BTN_L1, "Naranja"},
-    {33, RASGUEO_ARRIBA, 0, "Rasgueo arriba"},
-    {32, RASGUEO_ABAJO, 0, "Rasgueo abajo"},
-    {35, TRASTE, BTN_START, "Start"},    // Pull-up externa de 10 kΩ
-    {34, TRASTE, BTN_SELECT, "Select"},  // Pull-up externa de 10 kΩ
-    {23, TRASTE, BTN_R1, "Extra"},       // P. ej. Star Power
+    {32, RASGUEO_ARRIBA, 0, "Rasgueo arriba"},
+    {33, RASGUEO_ABAJO, 0, "Rasgueo abajo"},
+    {35, TRASTE, BTN_START, "Start"},    // Solo entrada: necesita resistencia externa de 10 kΩ
+    {23, TRASTE, BTN_SELECT, "Select"},
+    {22, TRASTE, BTN_R1, "Extra"},       // P. ej. Star Power
 };
 const uint8_t NUM_ENTRADAS = sizeof(entradas) / sizeof(entradas[0]);
 
@@ -82,29 +101,30 @@ const int16_t EJE_MIN = -32767;
 const int16_t EJE_CENTRO = 0;
 const int16_t EJE_MAX = 32767;
 
-uint8_t estadosPrevios[NUM_ENTRADAS];
+Antirrebote filtros[NUM_ENTRADAS];
 bool rasgueoArriba = false;
 bool rasgueoAbajo = false;
 bool estabaConectado = false;
 
 void actualizarRasgueo()
 {
-    // Si por rebote se leen las dos direcciones a la vez, queda centrado.
+    // Si se leen las dos direcciones a la vez, queda centrado.
+    int16_t y = EJE_CENTRO;
     if (rasgueoArriba && !rasgueoAbajo)
     {
-        bleGamepad.setY(EJE_MIN);
+        y = EJE_MIN;
         bleGamepad.setHat1(HAT_UP);
     }
     else if (rasgueoAbajo && !rasgueoArriba)
     {
-        bleGamepad.setY(EJE_MAX);
+        y = EJE_MAX;
         bleGamepad.setHat1(HAT_DOWN);
     }
     else
     {
-        bleGamepad.setY(EJE_CENTRO);
         bleGamepad.setHat1(HAT_CENTERED);
     }
+    bleGamepad.setY(RASGUEO_TAMBIEN_EN_EJE_Y ? y : EJE_CENTRO);
 }
 
 const char *motivoReinicio()
@@ -134,7 +154,7 @@ void setup()
     {
         // GPIO34–39 no tienen pull-up interna: usan la resistencia externa.
         pinMode(entradas[i].pin, entradas[i].pin >= 34 ? INPUT : INPUT_PULLUP);
-        estadosPrevios[i] = HIGH;
+        filtros[i] = Antirrebote(ANTIRREBOTE_PRESIONAR_MS, ANTIRREBOTE_SOLTAR_MS);
     }
 
     BleGamepadConfiguration config;
@@ -177,14 +197,14 @@ void loop()
 
     // Los pulsadores se leen y se muestran por el monitor serie aunque no haya
     // teléfono conectado, para poder identificar los pines de la guitarra.
+    const uint32_t ahora = millis();
     for (uint8_t i = 0; i < NUM_ENTRADAS; i++)
     {
-        const uint8_t estado = digitalRead(entradas[i].pin);
-        if (estado == estadosPrevios[i]) continue;
+        const bool lectura = (digitalRead(entradas[i].pin) == HIGH) == PRESIONADO_ES_ALTO;
+        if (!filtros[i].actualizar(lectura, ahora)) continue;
 
-        estadosPrevios[i] = estado;
         cambio = true;
-        const bool presionado = (estado == LOW);
+        const bool presionado = filtros[i].presionado();
 
         switch (entradas[i].funcion)
         {
@@ -208,5 +228,5 @@ void loop()
 
     if (cambio && conectado) bleGamepad.sendReport();
 
-    delay(5);  // Lectura cada 5 ms; también filtra el rebote de los pulsadores
+    delay(1);  // Lectura cada 1 ms; el rebote lo filtra Antirrebote
 }
