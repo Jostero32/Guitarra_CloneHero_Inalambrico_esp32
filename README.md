@@ -51,8 +51,9 @@ recargable con regulación a 5 V por USB o VIN.
 ## Versión joystick para teléfono
 
 En Android algunos botones de esta versión no se reconocen. La carpeta
-[`ControlEsp32GuitarraJoystick`](ControlEsp32GuitarraJoystick/) tiene una variante con el mismo circuito que
-envía el rasgueo por el joystick y la cruceta, los trastes como A, B, X, Y y L1, y el botón extra como R1.
+[`ControlEsp32GuitarraJoystick`](ControlEsp32GuitarraJoystick/) tiene una variante que envía el rasgueo por la
+cruceta, los trastes como A, B, X, Y y L1, y Select como R1. Un mismo sketch sirve para tres guitarras (verde,
+morada y naranja), cada una con sus pines.
 
 ## Diagnóstico de pines
 
